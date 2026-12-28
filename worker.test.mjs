@@ -81,3 +81,54 @@ test('blocked and malformed metadata cannot return a link', async () => {
   const oversized = await handle(request(), env, async () => Response.json({ extra: 'x'.repeat(140_000) }));
   assert.equal(oversized.status, 502);
 });
+
+test('public health reports version and configuration without fetching upstream', async () => {
+  for (const path of ['/', '/health']) {
+    for (const [config, configured] of [
+      [env, true], [{}, false], [{ ...env, GINGERRUSH_AUTHORIZED: 'false' }, false],
+      [{ ...env, ALLOWED_ORIGINS: 'https://game.example/game/' }, false],
+    ]) {
+      const response = await handle(request(path, {}), config, () => assert.fail('health contacted upstream'));
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('access-control-allow-origin'), null);
+      assert.deepEqual(await response.json(), { status: 'ok', version: '1.1.0', integrationConfigured: configured });
+    }
+  }
+  assert.equal((await handle(request('/health', {}, 'POST'), env, () => assert.fail())).status, 405);
+  const denied = await handle(request(route, {}), env, () => assert.fail('lookup contacted upstream'));
+  assert.equal(denied.status, 403);
+  assert.deepEqual(await denied.json(), { error: 'origin_denied' });
+});
+
+test('allows official file and shared filesystem paths without changing the supplied URL', async () => {
+  for (const downloadURL of [
+    'https://pixeldrain.com/u/fake1234',
+    'https://pixeldrain.net/api/file/fake1234',
+    'https://pixeldrain.net/api/filesystem/fake1234/Synthetic%20fixture.7z',
+    'https://pixeldrain.com/api/filesystem/fake1234/folder/Synthetic%20%E3%81%82.zip',
+    'https://pixeldrain.com/d/fake1234',
+    'https://www.pixeldrain.net/d/fake1234/folder/Synthetic%20fixture.zip',
+  ]) {
+    const response = await handle(request(), env,
+      async () => Response.json({ ...allowedPackage, downloadURL }));
+    assert.equal(response.status, 200, downloadURL);
+    assert.equal((await response.json()).downloadURL, downloadURL);
+  }
+});
+
+test('rejects private shares, traversal, malformed paths and URL options', async () => {
+  for (const suffix of [
+    '/api/filesystem/me/fake.zip', '/d/me', '/d/short', '/api/filesystem/fake1234',
+    '/api/filesystem/fake1234/../other123/file.zip',
+    '/api/filesystem/fake1234/%2e%2E/file.zip',
+    '/d/fake1234/%252e%252e/file.zip', '/d/fake1234/dir%2Ffake.zip',
+    '/d/fake1234/dir%5cfake.zip', '/d/fake1234/%00.zip',
+    '/d/fake1234//file.zip', '/d/fake1234/file%.zip', '/d/fake1234/%C0%AF.zip',
+    '/d/fake1234/file.zip?attach', '/d/fake1234/file.zip#fragment', '/api/admin/fake1234',
+  ]) {
+    const response = await handle(request(), env,
+      async () => Response.json({ ...allowedPackage, downloadURL: 'https://pixeldrain.net' + suffix }));
+    assert.equal(response.status, 502, suffix);
+    assert.equal((await response.json()).downloadURL, undefined);
+  }
+});

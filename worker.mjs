@@ -1,7 +1,35 @@
 const MD5 = /^[a-f0-9]{32}$/i;
 const ROUTE = /^\/download\/package\/([a-f0-9]{32})$/i;
-const PIXELDRAIN = /^https:\/\/(?:www\.)?pixeldrain\.com\/(?:u|api\/file)\/[A-Za-z0-9_-]{1,64}(?![\s\S])/;
+const VERSION = '1.1.0';
+const PIXELDRAIN_HOST = /^https:\/\/(?:www\.)?pixeldrain\.(?:com|net)(\/[^?#]*)(?![\s\S])/i;
+const FILE_PATH = /^\/(?:u|api\/file)\/[A-Za-z0-9_-]{1,64}$/;
+const SHARE_ID = /^[A-Za-z0-9]{8}$/;
 const LIMIT = 128 * 1024;
+
+function isPixeldrainLink(value) {
+  if (typeof value !== 'string' || value.length > 4096 || /[\s\\\x00-\x1f\x7f]/u.test(value)) return false;
+  // Read the raw path before URL normalization can remove dot segments.
+  const path = PIXELDRAIN_HOST.exec(value)?.[1];
+  if (!path) return false;
+  if (FILE_PATH.test(path)) return true;
+  const isApi = path.startsWith('/api/filesystem/');
+  const isViewer = path.startsWith('/d/');
+  if (!isApi && !isViewer) return false;
+  const [shareId, ...segments] = path.slice(isApi ? '/api/filesystem/'.length : '/d/'.length).split('/');
+  if (!SHARE_ID.test(shareId) || segments.length > 64) return false;
+  if (!segments.length) return isViewer;
+  return segments.every(segment => {
+    if (!/^(?:[A-Za-z0-9._~!$&'()*+,;=:@-]|%[\da-f]{2})+$/i.test(segment)) return false;
+    try {
+      const decoded = decodeURIComponent(segment);
+      return Boolean(decoded) && decoded !== '.' && decoded !== '..' &&
+        !/[\/\\\x00-\x1f\x7f]|%[\da-f]{2}/i.test(decoded) &&
+        new TextEncoder().encode(decoded).length <= 255;
+    } catch {
+      return false;
+    }
+  });
+}
 
 async function readJson(response) {
   if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '') ||
@@ -29,7 +57,13 @@ function isAllowed(origin, env) {
   if (!origin) return false;
   return String(env.ALLOWED_ORIGINS || '').split(',').some(entry => {
     const value = entry.trim();
-    return value.startsWith('https://') && value === origin;
+    if (value !== origin) return false;
+    try {
+      const url = new URL(value);
+      return url.protocol === 'https:' && url.origin === value;
+    } catch {
+      return false;
+    }
   });
 }
 
@@ -49,8 +83,21 @@ export async function handle(request, env, fetchUpstream = fetch) {
     headers.set('Access-Control-Expose-Headers', 'Retry-After');
   }
   const reply = (status, body) => Response.json(body, { status, headers });
-  if (!allowed) return reply(403, { error: 'origin_denied' });
   const url = new URL(request.url);
+  if (url.pathname === '/' || url.pathname === '/health') {
+    if (url.search) return reply(400, { error: 'invalid_health_request' });
+    if (request.method !== 'GET') {
+      headers.set('Allow', 'GET');
+      return reply(405, { error: 'method_denied' });
+    }
+    return reply(200, {
+      status: 'ok',
+      version: VERSION,
+      integrationConfigured: env.GINGERRUSH_AUTHORIZED === 'true' &&
+        String(env.ALLOWED_ORIGINS || '').split(',').some(entry => isAllowed(entry.trim(), env)),
+    });
+  }
+  if (!allowed) return reply(403, { error: 'origin_denied' });
   const route = ROUTE.exec(url.pathname);
   if (!route || url.search) return reply(400, { error: 'invalid_lookup' });
   if (request.method === 'OPTIONS' && request.headers.get('access-control-request-method') === 'GET' &&
@@ -91,7 +138,7 @@ export async function handle(request, env, fetchUpstream = fetch) {
         ['denied', 'forbidden', 'banned', 'embed_not_allowed', 'hotlink_detected'].includes(data.status)) {
       return reply(403, { error: 'package_denied' });
     }
-    if (typeof data.downloadURL !== 'string' || !PIXELDRAIN.test(data.downloadURL)) {
+    if (!isPixeldrainLink(data.downloadURL)) {
       return reply(502, { error: 'invalid_download_url' });
     }
     if (!Array.isArray(data.songs) || data.songs.length > 1024) {
