@@ -1,0 +1,9 @@
+name = "gingerrush2pixeldrain-api"
+main = "worker.mjs"
+compatibility_date = "2025-04-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+ALLOWED_ORIGINS = "https://openlr2web.github.io,https://dokishep.github.io"
+GINGERRUSH_AUTHORIZED = "false"
