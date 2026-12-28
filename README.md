@@ -1,6 +1,6 @@
 # GingerRush metadata resolver
 
-A Cloudflare Worker that requests package metadata from GingerRush and returns a small validated response containing the Pixeldrain URL and package details. It never contacts Pixeldrain or handles archive bytes. Use it only when GingerRush authorizes this server-side lookup.
+A Cloudflare Worker that requests package metadata from GingerRush and returns a validated Pixeldrain URL and package details. It never contacts Pixeldrain or handles archive bytes. Use it only when GingerRush authorizes this server-side lookup.
 
 ## Deploy
 
@@ -38,7 +38,7 @@ The checked-in Wrangler config omits both names from `[vars]` and uses `keep_var
 
 Only credential-free HTTPS URLs on the official `pixeldrain.com` or `pixeldrain.net` hosts are accepted. Supported public path forms include `/u/<file-id>`, `/api/file/<file-id>`, `/d/<share-id>` and nested viewer paths, and `/api/filesystem/<share-id>/<path>`. Private `/me` paths, credentials, fragments, query options, malformed encodings, and traversal paths are rejected. The Worker does not contact Pixeldrain or test whether a public link works. It does not rewrite provider links to bypass access restrictions.
 
-Denied or banned responses contain no download link. Upstream redirects are refused. Relevant denial, unavailability, and rate-limit status codes are returned; valid `Retry-After` values are preserved. A game can open a returned link after a user action. Pixeldrain controls access and whether the browser shows a page or saves a file. The Worker cannot bypass provider refusal, choose a local save destination, or import an archive into the game.
+Denied or banned responses contain no download link. The Worker refuses upstream redirects, preserves upstream status codes 401, 403, 404, 429, 451, and 503, and keeps valid `Retry-After` values. Other upstream errors return 502. A game can open a returned link after a user action. Pixeldrain controls access and whether the browser shows a page or saves a file. The Worker cannot bypass provider refusal, choose a local save destination, or import an archive into the game.
 
 ## Tests and license
 
