@@ -1,48 +1,47 @@
-# GingerRush to Pixeldrain API
+# GingerRush metadata resolver
 
-A Cloudflare Worker that makes a credential-free request to GingerRush's package metadata endpoint and returns a validated Pixeldrain link and minimal package metadata. The Worker never contacts Pixeldrain or handles package bytes. Use it only where GingerRush authorizes the server-side integration.
+A Cloudflare Worker that requests package metadata from GingerRush and returns a small validated response containing the Pixeldrain URL and package details. It never contacts Pixeldrain or handles archive bytes. Use it only when GingerRush authorizes this server-side lookup.
 
-## Deploy from GitHub
+## Deploy
 
-Cloudflare Workers Free provides a `workers.dev` URL and currently includes 100,000 requests per day per Cloudflare account. In **Workers & Pages**, create a Worker by importing a Git repository. Select GitHub and authorize Cloudflare for `OpenLR2Web/gingerrush2pixeldrain-api`. Use these settings:
+In Cloudflare **Workers & Pages**, import `OpenLR2Web/gingerrush2pixeldrain-api` from GitHub and use:
 
 | Setting | Value |
 | --- | --- |
 | Worker name | `gingerrush2pixeldrain-api` |
-| Repository | `OpenLR2Web/gingerrush2pixeldrain-api` |
 | Production branch | `main` |
-| Root directory | Repository root (`/` or leave the default) |
+| Root directory | `/` |
 | Build command | `node --test worker.test.mjs` |
 | Deploy command | `npx wrangler deploy` |
 | Preview builds | Disabled |
 
-The worker name must match `wrangler.toml`. The dashboard displays the deployment URL. See [Workers Git integration](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/), [build configuration](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/), and [Free plan limits](https://developers.cloudflare.com/workers/platform/limits/).
+The Worker name must match `wrangler.toml`. Cloudflare shows the deployed `workers.dev` URL. From this directory, the CLI sequence is:
 
-For a CLI deployment from this directory, run `node --test worker.test.mjs`, `npx wrangler login`, then `npx wrangler deploy`.
+```sh
+node --test worker.test.mjs
+npx wrangler login
+npx wrangler deploy
+```
 
-In the **deployed Worker** under **Settings → Variables and Secrets**, set these runtime text variables:
+Set these deployed Worker text variables in **Settings → Variables and Secrets**:
 
-- `ALLOWED_ORIGINS` is a comma-separated list of exact HTTPS game origins. For example, `https://openlr2web.github.io`. A GitHub Pages origin applies to every project on that hostname.
-- `GINGERRUSH_AUTHORIZED` is `true` only once GingerRush has authorized your integration. An unset variable keeps upstream lookups disabled.
+- `ALLOWED_ORIGINS`: comma-separated exact HTTPS game origins, with no path. For example, `https://openlr2web.github.io`. A GitHub Pages origin applies to every project on that hostname.
+- `GINGERRUSH_AUTHORIZED`: `true` only after GingerRush authorizes this server-side integration. Leave it unset or `false` otherwise.
 
-Before merging into the production branch, confirm both values in the Worker dashboard and confirm the Git deploy command uses this repository's Wrangler config. The config sets `keep_vars = true` and omits both names from `[vars]`, so Wrangler can preserve the dashboard values on Git deployments. After deployment, open `/` and confirm the reported version and `integrationConfigured` state. Build environment variables are separate from deployed Worker bindings. Browser CORS is not authentication and does not protect the free quota from non-browser clients. See [Wrangler configuration](https://developers.cloudflare.com/workers/wrangler/configuration/) and [Workers variables](https://developers.cloudflare.com/workers/configuration/environment-variables/).
+The checked-in Wrangler config omits both names from `[vars]` and uses `keep_vars = true`, so Git deployments preserve dashboard values. Build environment variables do not configure deployed Worker bindings. Browser CORS only restricts browser origins; it is not authentication for non-browser clients.
 
 ## API
 
-`GET /download/package/<32 hex MD5>` accepts no query string. Successful JSON contains `downloadURL`, `fileName`, `fileSize`, `banned: false`, and `songs` with validated MD5s. The requested MD5 must appear in the metadata. The resolver returns approved HTTPS Pixeldrain URLs unchanged. Supported paths on `pixeldrain.com` and `pixeldrain.net` (including their `www` hosts) are:
+`GET /` and `GET /health` return status, version, and whether both required integration settings are present. The health response does not make an upstream request or reveal lookup data. A request with an `Origin` header is not needed for health.
 
-- `/u/<file-id>` and `/api/file/<file-id>`.
-- `/d/<8-character-share-id>` and nested viewer paths.
-- `/api/filesystem/<8-character-share-id>/<encoded-path>`.
+`GET /download/package/<32 hex MD5>` accepts no query string and requires an exact allowed `Origin`. Successful JSON contains `downloadURL`, `fileName`, `fileSize`, `banned: false`, and `songs` with validated MD5s. The requested MD5 must appear in the metadata. The response contains no archive bytes.
 
-Private `/me` paths, credentials, fragments, query options, malformed escapes and traversal are excluded. Accepting a public link format does not establish that the share is accessible. The Worker does not contact Pixeldrain. See the [Pixeldrain API](https://pixeldrain.net/api) and [filesystem sharing guide](https://pixeldrain.net/filesystem).
+Only credential-free HTTPS URLs on the official `pixeldrain.com` or `pixeldrain.net` hosts are accepted. Supported public path forms include `/u/<file-id>`, `/api/file/<file-id>`, `/d/<share-id>` and nested viewer paths, and `/api/filesystem/<share-id>/<path>`. Private `/me` paths, credentials, fragments, query options, malformed encodings, and traversal paths are rejected. The Worker does not contact Pixeldrain or test whether a public link works. It does not rewrite provider links to bypass access restrictions.
 
-A denial or banned response exposes no download link. HTTP 429 and valid Retry-After values are preserved, and upstream redirects are refused. Clients can open a provider-returned viewer URL as supplied. If direct download is denied, present the provider's official page and manual import rather than rewriting or retrying the blocked link. Pixeldrain still controls access, and the browser decides whether to show a page or save a file and where to save it.
+Denied or banned responses contain no download link. Upstream redirects are refused. Relevant denial, unavailability, and rate-limit status codes are returned; valid `Retry-After` values are preserved. A game can open a returned link after a user action. Pixeldrain controls access and whether the browser shows a page or saves a file. The Worker cannot bypass provider refusal, choose a local save destination, or import an archive into the game.
 
-`GET /` and `GET /health` return `{ "status": "ok", "version": "1.1.0", "integrationConfigured": false }` without an Origin header, lookup data, or upstream traffic. The boolean reports whether authorization is enabled and an HTTPS origin is configured. It does not check live upstream authorization or availability. The lookup still requires an approved Origin header, so opening a lookup URL in the address bar returns `origin_denied`.
+## Tests and license
 
-## Test
-
-Run `node --test worker.test.mjs`. All fixtures are synthetic and every upstream request is mocked.
+Run `node --test worker.test.mjs`. Fixtures are synthetic and all GingerRush requests are mocked.
 
 Licensed under [MIT-0](LICENSE).
