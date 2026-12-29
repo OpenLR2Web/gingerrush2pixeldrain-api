@@ -209,6 +209,13 @@ test('accepts a streamed body at the 8 MiB bound and rejects oversize bodies wit
     error: 'metadata_too_large', upstreamStatus: 200,
     observedBytes: targetLength + 1, limitBytes: targetLength,
   });
+  const farOversizeLength = await handle(request(), env, async () => new Response('{}', {
+    headers: { 'content-type': 'application/json', 'content-length': String(targetLength * 100) },
+  }));
+  assert.deepEqual(await farOversizeLength.json(), {
+    error: 'metadata_too_large', upstreamStatus: 200,
+    observedBytes: targetLength + 1, limitBytes: targetLength,
+  });
 
   const overLimit = new Uint8Array(targetLength + 1);
   const streamedRejected = await handle(request(), env, async () => new Response(new ReadableStream({

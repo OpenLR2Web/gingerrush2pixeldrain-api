@@ -63,8 +63,9 @@ async function readJson(response) {
     throw new MetadataError('metadata_content_length_invalid', 'content_length');
   }
   if (headerLength && Number(headerLength) > LIMIT) {
+    const declaredBytes = Number(headerLength);
     throw new MetadataError('metadata_too_large', 'content_length', {
-      observedBytes: Number.isSafeInteger(Number(headerLength)) ? Number(headerLength) : null,
+      observedBytes: Number.isSafeInteger(declaredBytes) ? Math.min(declaredBytes, LIMIT + 1) : null,
       limitBytes: LIMIT,
     });
   }
@@ -83,7 +84,7 @@ async function readJson(response) {
       const { done, value } = item;
       if (done) { finished = true; break; }
       if (length + value.length > LIMIT) throw new MetadataError('metadata_too_large', 'body_size', {
-        observedBytes: length + value.length, limitBytes: LIMIT,
+        observedBytes: Math.min(length + value.length, LIMIT + 1), limitBytes: LIMIT,
       });
       chunks.push(value);
       length += value.length;
