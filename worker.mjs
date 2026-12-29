@@ -6,6 +6,27 @@ const FILE_PATH = /^\/(?:u|api\/file)\/[A-Za-z0-9_-]{1,64}$/;
 const SHARE_ID = /^[A-Za-z0-9]{8}$/;
 const LIMIT = 128 * 1024;
 
+class MetadataError extends Error {
+  constructor(code, phase) {
+    super(code);
+    this.code = code;
+    this.phase = phase;
+  }
+}
+
+function safeErrorClass(error) {
+  return ['TimeoutError', 'AbortError', 'TypeError', 'RangeError', 'SyntaxError'].includes(error?.name)
+    ? error.name : 'Error';
+}
+
+function logFailure(phase, error, upstreamStatus) {
+  console.warn('gingerrush_resolver_failure', JSON.stringify({
+    phase,
+    errorClass: safeErrorClass(error),
+    upstreamStatus: Number.isInteger(upstreamStatus) ? upstreamStatus : null,
+  }));
+}
+
 function isPixeldrainLink(value) {
   if (typeof value !== 'string' || value.length > 4096 || /[\s\\\x00-\x1f\x7f]/u.test(value)) return false;
   // Read the raw path before URL normalization can remove dot segments.
@@ -32,24 +53,38 @@ function isPixeldrainLink(value) {
 }
 
 async function readJson(response) {
-  if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '') ||
-      Number(response.headers.get('content-length')) > LIMIT || !response.body) {
-    throw new Error('Invalid metadata response');
+  if (!/^application\/json(?:\s*;|$)/i.test(response.headers.get('content-type') || '')) {
+    throw new MetadataError('metadata_content_type_invalid', 'content_type');
   }
-  const reader = response.body.getReader();
+  const headerLength = response.headers.get('content-length');
+  if (headerLength && (!/^\d+$/.test(headerLength) || Number(headerLength) > LIMIT)) {
+    throw new MetadataError('metadata_too_large', 'content_length');
+  }
+  if (!response.body) throw new MetadataError('metadata_body_missing', 'body');
+  let reader;
+  try { reader = response.body.getReader(); }
+  catch { throw new MetadataError('metadata_stream_failed', 'stream'); }
   const bytes = new Uint8Array(LIMIT);
   let length = 0;
+  let finished = false;
   try {
     while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (length + value.length > LIMIT) throw new Error('Oversized metadata');
+      let item;
+      try { item = await reader.read(); }
+      catch { throw new MetadataError('metadata_stream_failed', 'stream'); }
+      const { done, value } = item;
+      if (done) { finished = true; break; }
+      if (length + value.length > LIMIT) throw new MetadataError('metadata_too_large', 'body_size');
       bytes.set(value, length);
       length += value.length;
     }
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)));
+    let text;
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)); }
+    catch { throw new MetadataError('metadata_invalid_utf8', 'decode'); }
+    try { return JSON.parse(text); }
+    catch { throw new MetadataError('metadata_invalid_json', 'parse'); }
   } finally {
-    await reader.cancel();
+    if (!finished) reader.cancel().catch(() => {});
   }
 }
 
@@ -114,11 +149,19 @@ export async function handle(request, env, fetchUpstream = fetch) {
   if (env.GINGERRUSH_AUTHORIZED !== 'true') return reply(503, { error: 'integration_disabled' });
   const md5 = route[1].toLowerCase();
   try {
-    const response = await fetchUpstream('https://gingerrush.com/download/package/' + md5, {
-      method: 'GET', redirect: 'manual', credentials: 'omit', cache: 'no-store',
-      headers: { Accept: 'application/json', Origin: origin },
-      signal: AbortSignal.timeout(5000),
-    });
+    let response;
+    try {
+      response = await fetchUpstream('https://gingerrush.com/download/package/' + md5, {
+        method: 'GET', redirect: 'manual', credentials: 'omit', cache: 'no-store',
+        headers: { Accept: 'application/json', Origin: origin },
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch (error) {
+      const timedOut = error?.name === 'TimeoutError';
+      const code = timedOut ? 'upstream_timeout' : 'upstream_transport_failed';
+      logFailure(timedOut ? 'upstream_timeout' : 'upstream_fetch', error);
+      return reply(timedOut ? 504 : 502, { error: code });
+    }
     if (!response.ok) {
       const retry = retryAfter(response);
       if (retry) headers.set('Retry-After', retry);
@@ -130,24 +173,31 @@ export async function handle(request, env, fetchUpstream = fetch) {
       }
       return reply(502, { error: 'upstream_unavailable', upstreamStatus: status });
     }
-    const data = await readJson(response);
+    let data;
+    try { data = await readJson(response); }
+    catch (error) {
+      const code = error instanceof MetadataError ? error.code : 'metadata_stream_failed';
+      const phase = error instanceof MetadataError ? error.phase : 'body';
+      logFailure(phase, error, response.status);
+      return reply(502, { error: code, upstreamStatus: response.status });
+    }
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
-      return reply(502, { error: 'invalid_metadata' });
+      return reply(502, { error: 'invalid_metadata', upstreamStatus: response.status });
     }
     if (data.banned || data.denied || data.error ||
         ['denied', 'forbidden', 'banned', 'embed_not_allowed', 'hotlink_detected'].includes(data.status)) {
       return reply(403, { error: 'package_denied' });
     }
     if (!isPixeldrainLink(data.downloadURL)) {
-      return reply(502, { error: 'invalid_download_url' });
+      return reply(502, { error: 'invalid_download_url', upstreamStatus: response.status });
     }
     if (!Array.isArray(data.songs) || data.songs.length > 1024) {
-      return reply(502, { error: 'invalid_song_list' });
+      return reply(502, { error: 'invalid_song_list', upstreamStatus: response.status });
     }
     const hashes = new Set(data.songs.map(song => song?.md5)
       .filter(hash => typeof hash === 'string' && hash.length === 32 && MD5.test(hash))
       .map(hash => hash.toLowerCase()));
-    if (!hashes.has(md5)) return reply(404, { error: 'requested_chart_not_listed' });
+    if (!hashes.has(md5)) return reply(404, { error: 'requested_chart_not_listed', upstreamStatus: response.status });
     const fileName = typeof data.fileName === 'string' && /^[^/\\\x00-\x1f\x7f]{1,160}\.(?:zip|7z)$/i.test(data.fileName)
       ? data.fileName : 'gingerrush_' + md5 + '.7z';
     const fileSize = Number.isSafeInteger(data.fileSize) && data.fileSize > 0 && data.fileSize <= 256 * 1024 * 1024
@@ -157,7 +207,8 @@ export async function handle(request, env, fetchUpstream = fetch) {
       songs: Array.from(hashes, hash => ({ md5: hash })),
     });
   } catch (error) {
-    return reply(error.name === 'TimeoutError' ? 504 : 502, { error: 'metadata_lookup_failed' });
+    logFailure('validation', error);
+    return reply(502, { error: 'metadata_validation_failed' });
   }
 }
 

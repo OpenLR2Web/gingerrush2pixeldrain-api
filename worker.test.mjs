@@ -135,3 +135,43 @@ test('rejects private shares, traversal, malformed paths and URL options', async
     assert.equal((await response.json()).downloadURL, undefined);
   }
 });
+
+test('classifies upstream transport, timeout, content type, UTF-8 and JSON failures safely', async () => {
+  for (const [fetcher, status, code] of [
+    [async () => { throw new TypeError('secret URL and body must not be returned'); }, 502, 'upstream_transport_failed'],
+    [async () => { const error = new Error('private detail'); error.name = 'TimeoutError'; throw error; }, 504, 'upstream_timeout'],
+  ]) {
+    const response = await handle(request(), env, fetcher);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error: code });
+  }
+  for (const [responseFromUpstream, code, phase] of [
+    [() => new Response('{"ok":true}', { headers: { 'content-type': 'text/html' } }), 'metadata_content_type_invalid', 'content_type'],
+    [() => new Response('{"bad":', { headers: { 'content-type': 'application/json' } }), 'metadata_invalid_json', 'parse'],
+    [() => new Response(new Uint8Array([0xff]), { headers: { 'content-type': 'application/json' } }), 'metadata_invalid_utf8', 'decode'],
+  ]) {
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args);
+    try {
+      const response = await handle(request(), env, async () => responseFromUpstream());
+      assert.equal(response.status, 502);
+      assert.deepEqual(await response.json(), { error: code, upstreamStatus: 200 });
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0][0], 'gingerrush_resolver_failure');
+      assert.deepEqual(JSON.parse(warnings[0][1]), { phase, errorClass: 'Error', upstreamStatus: 200 });
+      assert.equal(JSON.stringify(warnings).includes('private detail'), false);
+    } finally { console.warn = originalWarn; }
+  }
+});
+
+test('classifies upstream body stream failures without exposing reader details', async () => {
+  const body = new ReadableStream({
+    pull(controller) { controller.error(new Error('private body bytes')); },
+  });
+  const response = await handle(request(), env, async () => new Response(body, {
+    headers: { 'content-type': 'application/json' },
+  }));
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { error: 'metadata_stream_failed', upstreamStatus: 200 });
+});
