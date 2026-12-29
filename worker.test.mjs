@@ -94,7 +94,7 @@ test('public health reports version and configuration without fetching upstream'
       const response = await handle(request(path, {}), config, () => assert.fail('health contacted upstream'));
       assert.equal(response.status, 200);
       assert.equal(response.headers.get('access-control-allow-origin'), null);
-      assert.deepEqual(await response.json(), { status: 'ok', version: '1.1.0', integrationConfigured: configured });
+      assert.deepEqual(await response.json(), { status: 'ok', version: '1.2.0', integrationConfigured: configured });
     }
   }
   assert.equal((await handle(request('/health', {}, 'POST'), env, () => assert.fail())).status, 405);
@@ -174,4 +174,58 @@ test('classifies upstream body stream failures without exposing reader details',
   }));
   assert.equal(response.status, 502);
   assert.deepEqual(await response.json(), { error: 'metadata_stream_failed', upstreamStatus: 200 });
+});
+
+test('accepts large valid metadata and large song lists above the former caps', async () => {
+  const songs = Array.from({ length: 1800 }, (_, index) => ({
+    md5: index.toString(16).padStart(32, '0'), title: `Synthetic chart ${index} ${'x'.repeat(90)}`,
+  }));
+  songs.push({ md5: hash, title: 'Requested synthetic chart' });
+  const input = { ...allowedPackage, songs };
+  const serialized = JSON.stringify(input);
+  assert.ok(Buffer.byteLength(serialized) > 128 * 1024);
+  const response = await handle(request(), env, async () => Response.json(input));
+  assert.equal(response.status, 200);
+  const output = await response.json();
+  assert.deepEqual(output.songs, [{ md5: hash }]);
+});
+
+test('accepts a streamed body at the 8 MiB bound and rejects oversize bodies with safe byte counts', async () => {
+  const base = JSON.stringify({ ...allowedPackage, padding: '' });
+  const targetLength = 8 * 1024 * 1024;
+  const body = base.replace('"padding":""', `"padding":"${'x'.repeat(targetLength - Buffer.byteLength(base))}"`);
+  assert.equal(Buffer.byteLength(body), targetLength);
+  const accepted = await handle(request(), env, async () => new Response(body, {
+    headers: { 'content-type': 'application/json' },
+  }));
+  assert.equal(accepted.status, 200);
+  assert.deepEqual((await accepted.json()).songs, [{ md5: hash }]);
+
+  const contentLengthRejected = await handle(request(), env, async () => new Response('{}', {
+    headers: { 'content-type': 'application/json', 'content-length': String(targetLength + 1) },
+  }));
+  assert.equal(contentLengthRejected.status, 502);
+  assert.deepEqual(await contentLengthRejected.json(), {
+    error: 'metadata_too_large', upstreamStatus: 200,
+    observedBytes: targetLength + 1, limitBytes: targetLength,
+  });
+
+  const overLimit = new Uint8Array(targetLength + 1);
+  const streamedRejected = await handle(request(), env, async () => new Response(new ReadableStream({
+    start(controller) { controller.enqueue(overLimit); controller.close(); },
+  }), { headers: { 'content-type': 'application/json' } }));
+  assert.equal(streamedRejected.status, 502);
+  assert.deepEqual(await streamedRejected.json(), {
+    error: 'metadata_too_large', upstreamStatus: 200,
+    observedBytes: targetLength + 1, limitBytes: targetLength,
+  });
+});
+
+test('does not relax exact requested MD5 match for a large song list', async () => {
+  const songs = Array.from({ length: 1500 }, (_, index) => ({
+    md5: index.toString(16).padStart(32, '0'), title: 'Synthetic chart',
+  }));
+  const response = await handle(request(), env, async () => Response.json({ ...allowedPackage, songs }));
+  assert.equal(response.status, 404);
+  assert.deepEqual(await response.json(), { error: 'requested_chart_not_listed', upstreamStatus: 200 });
 });

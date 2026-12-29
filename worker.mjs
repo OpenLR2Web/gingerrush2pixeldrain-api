@@ -1,16 +1,17 @@
 const MD5 = /^[a-f0-9]{32}$/i;
 const ROUTE = /^\/download\/package\/([a-f0-9]{32})$/i;
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const PIXELDRAIN_HOST = /^https:\/\/(?:www\.)?pixeldrain\.(?:com|net)(\/[^?#]*)(?![\s\S])/i;
 const FILE_PATH = /^\/(?:u|api\/file)\/[A-Za-z0-9_-]{1,64}$/;
 const SHARE_ID = /^[A-Za-z0-9]{8}$/;
-const LIMIT = 128 * 1024;
+const LIMIT = 8 * 1024 * 1024;
 
 class MetadataError extends Error {
-  constructor(code, phase) {
+  constructor(code, phase, details = {}) {
     super(code);
     this.code = code;
     this.phase = phase;
+    this.details = details;
   }
 }
 
@@ -24,6 +25,7 @@ function logFailure(phase, error, upstreamStatus) {
     phase,
     errorClass: safeErrorClass(error),
     upstreamStatus: Number.isInteger(upstreamStatus) ? upstreamStatus : null,
+    ...(error?.details || {}),
   }));
 }
 
@@ -57,14 +59,20 @@ async function readJson(response) {
     throw new MetadataError('metadata_content_type_invalid', 'content_type');
   }
   const headerLength = response.headers.get('content-length');
-  if (headerLength && (!/^\d+$/.test(headerLength) || Number(headerLength) > LIMIT)) {
-    throw new MetadataError('metadata_too_large', 'content_length');
+  if (headerLength && !/^\d+$/.test(headerLength)) {
+    throw new MetadataError('metadata_content_length_invalid', 'content_length');
+  }
+  if (headerLength && Number(headerLength) > LIMIT) {
+    throw new MetadataError('metadata_too_large', 'content_length', {
+      observedBytes: Number.isSafeInteger(Number(headerLength)) ? Number(headerLength) : null,
+      limitBytes: LIMIT,
+    });
   }
   if (!response.body) throw new MetadataError('metadata_body_missing', 'body');
   let reader;
   try { reader = response.body.getReader(); }
   catch { throw new MetadataError('metadata_stream_failed', 'stream'); }
-  const bytes = new Uint8Array(LIMIT);
+  const chunks = [];
   let length = 0;
   let finished = false;
   try {
@@ -74,10 +82,15 @@ async function readJson(response) {
       catch { throw new MetadataError('metadata_stream_failed', 'stream'); }
       const { done, value } = item;
       if (done) { finished = true; break; }
-      if (length + value.length > LIMIT) throw new MetadataError('metadata_too_large', 'body_size');
-      bytes.set(value, length);
+      if (length + value.length > LIMIT) throw new MetadataError('metadata_too_large', 'body_size', {
+        observedBytes: length + value.length, limitBytes: LIMIT,
+      });
+      chunks.push(value);
       length += value.length;
     }
+    const bytes = new Uint8Array(length);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     let text;
     try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)); }
     catch { throw new MetadataError('metadata_invalid_utf8', 'decode'); }
@@ -179,7 +192,7 @@ export async function handle(request, env, fetchUpstream = fetch) {
       const code = error instanceof MetadataError ? error.code : 'metadata_stream_failed';
       const phase = error instanceof MetadataError ? error.phase : 'body';
       logFailure(phase, error, response.status);
-      return reply(502, { error: code, upstreamStatus: response.status });
+      return reply(502, { error: code, upstreamStatus: response.status, ...(error?.details || {}) });
     }
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
       return reply(502, { error: 'invalid_metadata', upstreamStatus: response.status });
@@ -191,20 +204,23 @@ export async function handle(request, env, fetchUpstream = fetch) {
     if (!isPixeldrainLink(data.downloadURL)) {
       return reply(502, { error: 'invalid_download_url', upstreamStatus: response.status });
     }
-    if (!Array.isArray(data.songs) || data.songs.length > 1024) {
+    if (!Array.isArray(data.songs)) {
       return reply(502, { error: 'invalid_song_list', upstreamStatus: response.status });
     }
-    const hashes = new Set(data.songs.map(song => song?.md5)
-      .filter(hash => typeof hash === 'string' && hash.length === 32 && MD5.test(hash))
-      .map(hash => hash.toLowerCase()));
-    if (!hashes.has(md5)) return reply(404, { error: 'requested_chart_not_listed', upstreamStatus: response.status });
+    const requestedChartListed = data.songs.some(song => {
+      const hash = song?.md5;
+      return typeof hash === 'string' && hash.length === 32 && MD5.test(hash) && hash.toLowerCase() === md5;
+    });
+    if (!requestedChartListed) return reply(404, { error: 'requested_chart_not_listed', upstreamStatus: response.status });
     const fileName = typeof data.fileName === 'string' && /^[^/\\\x00-\x1f\x7f]{1,160}\.(?:zip|7z)$/i.test(data.fileName)
       ? data.fileName : 'gingerrush_' + md5 + '.7z';
     const fileSize = Number.isSafeInteger(data.fileSize) && data.fileSize > 0 && data.fileSize <= 256 * 1024 * 1024
       ? data.fileSize : 0;
     return reply(200, {
       banned: false, downloadURL: data.downloadURL, fileName, fileSize,
-      songs: Array.from(hashes, hash => ({ md5: hash })),
+      // The caller only needs proof that the selected chart was listed. Keep
+      // the normalized response compact for clients with smaller body limits.
+      songs: [{ md5 }],
     });
   } catch (error) {
     logFailure('validation', error);
