@@ -60,7 +60,10 @@ test('preserves upstream denied/rate limits and stops on redirects', async () =>
     assert.equal(response.status, status === 302 ? 502 : status);
     assert.equal(response.headers.get('retry-after'), '120');
     assert.equal(response.headers.get('location'), null);
-    assert.equal((await response.json()).downloadURL, undefined);
+    const body = await response.json();
+    assert.equal(body.downloadURL, undefined);
+    assert.equal(body.upstreamStatus, status);
+    assert.equal(body.error, status === 429 ? 'rate_limited' : 'upstream_unavailable');
   }
 });
 

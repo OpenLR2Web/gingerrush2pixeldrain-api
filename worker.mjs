@@ -126,9 +126,9 @@ export async function handle(request, env, fetchUpstream = fetch) {
       if (response.body) response.body.cancel().catch(() => {});
       const status = response.status;
       if ([401, 403, 404, 429, 451, 503].includes(status)) {
-        return reply(status, { error: status === 429 ? 'rate_limited' : 'upstream_unavailable' });
+        return reply(status, { error: status === 429 ? 'rate_limited' : 'upstream_unavailable', upstreamStatus: status });
       }
-      return reply(502, { error: 'upstream_unavailable' });
+      return reply(502, { error: 'upstream_unavailable', upstreamStatus: status });
     }
     const data = await readJson(response);
     if (!data || typeof data !== 'object' || Array.isArray(data)) {
